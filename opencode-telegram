@@ -1,0 +1,1281 @@
+#!/usr/bin/env python3
+"""Telegram bridge for the local OpenCode server.
+
+  opencode-telegram setup     check the bot token and print the bot name
+  opencode-telegram run       run the bridge (systemd unit)
+  opencode-telegram status    show pairing and unit state
+  opencode-telegram send MSG  send MSG to the paired chat
+
+The subscriber lives in ~/.config/opencode-telegram/token (600). Telegram is
+reached directly when TUN is up, otherwise through the local sing-box proxy
+(set OPENCODE_TELEGRAM_PROXY to use another proxy URL); the OpenCode server is
+always reached over loopback.
+
+The bridge is one chat with a full assistant: streamed progress, photos and
+files, model/agent switching, inline buttons, message queueing, tool
+permission approvals and voice notes (transcribed by superwhisper).
+"""
+
+import base64
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+TOKEN_FILE = HOME / ".config/opencode-telegram/token"
+STATE_DIR = HOME / ".local/state/opencode-telegram"
+STATE_FILE = STATE_DIR / "state.json"
+FILES_DIR = STATE_DIR / "files"
+SERVICE_FILE = HOME / ".local/state/opencode/service.json"
+PROXY = os.environ.get("OPENCODE_TELEGRAM_PROXY", "http://127.0.0.1:2080")
+PROXY_PORT = urllib.parse.urlsplit(PROXY).port or 2080
+UNIT = "opencode-telegram.service"
+
+lock = threading.Lock()
+progress_lock = threading.Lock()
+
+HELP = """\
+/sessions — список сессий кнопками
+/use N | ses_… — выбрать сессию
+/new [заголовок] — новая сессия
+/status — текущая сессия, модель, VPN
+/model — выбрать модель
+/agent — выбрать агента
+/stop — прервать выполнение
+/steer текст — вклиниться в работу сейчас
+/queue текст — поставить в очередь
+/perms — ожидающие разрешения
+/stt [lang] — язык распознавания голосовых (ru/en)
+/vpn off|proxy|tun|status — VPN
+обычный текст — отправить в текущую сессию
+фото/файл — вложение к промпту
+голосовое — расшифровать и отправить
+reply на сообщение — ответить в ту сессию
+"""
+
+
+def die(msg):
+    print(f"opencode-telegram: {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def load_state():
+    try:
+        return json.loads(STATE_FILE.read_text())
+    except Exception:
+        return {}
+
+
+def save_state(state):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False))
+    os.chmod(tmp, 0o600)
+    tmp.replace(STATE_FILE)
+
+
+def token():
+    try:
+        value = TOKEN_FILE.read_text().strip()
+    except FileNotFoundError:
+        die(f"нет токена в {TOKEN_FILE}")
+    if not value:
+        die("токен пустой")
+    return value
+
+
+# ---------- OpenCode HTTP API ----------
+
+def service():
+    try:
+        data = json.loads(SERVICE_FILE.read_text())
+    except Exception:
+        die("OpenCode-сервер не запущен (нет service.json)")
+    return data["url"].rstrip("/"), data["password"]
+
+
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def api(method, path, body=None):
+    url, password = service()
+    data = None
+    headers = {
+        "Authorization": "Basic "
+        + base64.b64encode(f"opencode:{password}".encode()).decode()
+    }
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url + path, data=data, headers=headers, method=method)
+    with LOCAL_OPENER.open(req, timeout=20) as resp:
+        raw = resp.read()
+    return json.loads(raw) if raw else None
+
+
+def sessions(limit=15):
+    data = api("GET", "/api/session")
+    items = [s for s in data.get("data", []) if not s.get("parentID")]
+    items.sort(key=lambda s: s.get("time", {}).get("updated", 0), reverse=True)
+    return items[:limit]
+
+
+def session_info(session_id):
+    data = api("GET", f"/api/session/{urllib.parse.quote(session_id)}")
+    return data.get("data", data) if isinstance(data, dict) else data
+
+
+IDLE_UNTIL = {}
+
+
+def session_busy(session_id):
+    try:
+        info = session_info(session_id)
+    except Exception:
+        return False
+    t = info.get("time") or {}
+    busy = bool(t.get("busy")) and (not t.get("idle") or t["busy"] > t["idle"])
+    if busy and IDLE_UNTIL.get(session_id, 0) > (t.get("busy") or 0):
+        return False
+    return busy
+
+
+def session_title(session_id, fallback="—"):
+    try:
+        return session_info(session_id).get("title") or fallback
+    except Exception:
+        return fallback
+
+
+def tail_of(session_id, limit=20000):
+    try:
+        data = api(
+            "GET",
+            f"/api/session/{urllib.parse.quote(session_id)}/message?order=desc&limit=60",
+        )
+        messages = data.get("data", [])
+    except Exception:
+        return ""
+    for msg in messages:
+        if msg.get("type") != "assistant":
+            continue
+        parts = []
+        for item in msg.get("content", []):
+            if item.get("type") == "text" and item.get("text"):
+                parts.append(item["text"])
+        text = "\n".join(parts).strip()
+        if text:
+            return text[-limit:]
+    return ""
+
+
+# ---------- Telegram ----------
+
+def use_proxy():
+    if subprocess.run(
+        ["systemctl", "is-active", "--quiet", "vpn-tun.service"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0:
+        return False
+    with socket.socket() as s:
+        s.settimeout(0.3)
+        return s.connect_ex(("127.0.0.1", PROXY_PORT)) == 0
+
+
+def direct_opener():
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def proxy_opener():
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": PROXY, "https": PROXY})
+    )
+
+
+def telegram_opener():
+    return proxy_opener() if use_proxy() else direct_opener()
+
+
+def tg(method, http_timeout=20, **params):
+    url = f"https://api.telegram.org/bot{token()}/{method}"
+    data = json.dumps(params).encode()
+    req = urllib.request.Request(
+        url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    order = [proxy_opener(), direct_opener()] if use_proxy() else [direct_opener(), proxy_opener()]
+    last = None
+    throttled = False
+    for attempt in range(2):
+        for opener in order:
+            try:
+                with opener.open(req, timeout=http_timeout) as resp:
+                    payload = json.loads(resp.read())
+                if not payload.get("ok"):
+                    raise RuntimeError(payload.get("description", "telegram error"))
+                return payload["result"]
+            except urllib.error.HTTPError as exc:
+                try:
+                    payload = json.loads(exc.read())
+                except Exception:
+                    payload = {}
+                desc = payload.get("description", str(exc))
+                last = RuntimeError(desc)
+                if exc.code == 429:
+                    wait = (payload.get("parameters") or {}).get("retry_after", 1)
+                    time.sleep(min(float(wait), 10.0))
+                    throttled = True
+            except Exception as exc:
+                last = exc
+        if not throttled or attempt == 1:
+            break
+    raise last
+
+
+def split_text(text, size=4000):
+    text = text or ""
+    if len(text) <= size:
+        return [text]
+    chunks = []
+    rest = text
+    while len(rest) > size:
+        cut = rest.rfind("\n", 0, size)
+        if cut < size // 2:
+            cut = size
+        chunks.append(rest[:cut])
+        rest = rest[cut:].lstrip("\n")
+    if rest:
+        chunks.append(rest)
+    return chunks
+
+
+def send(text, reply_to=None, keyboard=None):
+    state = load_state()
+    chat = state.get("chat_id")
+    if not chat:
+        return None
+    message = None
+    chunks = split_text(text)
+    for index, chunk in enumerate(chunks):
+        params = {
+            "chat_id": chat,
+            "text": chunk,
+            "disable_web_page_preview": True,
+        }
+        if reply_to and index == 0:
+            params["reply_to_message_id"] = reply_to
+        if keyboard and index == len(chunks) - 1:
+            params["reply_markup"] = keyboard
+        message = tg("sendMessage", **params)
+    return message
+
+
+def edit_message(message_id, text, keyboard=None):
+    state = load_state()
+    chat = state.get("chat_id")
+    if not chat or not message_id:
+        return
+    chunks = split_text(text)
+    params = {
+        "chat_id": chat,
+        "message_id": message_id,
+        "text": chunks[0],
+        "disable_web_page_preview": True,
+    }
+    if keyboard is not None:
+        params["reply_markup"] = keyboard
+    try:
+        tg("editMessageText", **params)
+    except RuntimeError as exc:
+        if "not modified" in str(exc).lower():
+            pass
+        else:
+            raise
+    for chunk in chunks[1:]:
+        tg("sendMessage", chat_id=chat, text=chunk, disable_web_page_preview=True)
+
+
+def answer_callback(callback_id, text=None):
+    try:
+        tg("answerCallbackQuery", callback_query_id=callback_id, text=text)
+    except Exception:
+        pass
+
+
+def keyboard(rows):
+    return {"inline_keyboard": rows}
+
+
+def remember_sid(message_id, session_id):
+    if not message_id:
+        return
+    state = load_state()
+    with lock:
+        notified = state.setdefault("notified", {})
+        notified[str(message_id)] = session_id
+        if len(notified) > 200:
+            for key in list(notified)[:-200]:
+                notified.pop(key, None)
+        save_state(state)
+
+
+# ---------- progress ----------
+
+progress = {}
+
+
+def tool_brief(data):
+    inp = data.get("input") or {}
+    for key in ("command", "description", "filePath", "path", "pattern", "query", "url"):
+        value = inp.get(key)
+        if value:
+            return str(value)[:120]
+    try:
+        return json.dumps(inp, ensure_ascii=False)[:120]
+    except Exception:
+        return ""
+
+
+def render_progress(p):
+    lines = [f"⚙️ {p.get('title') or 'Работаю…'}"]
+    tools = p.get("tools") or []
+    if tools:
+        lines.append("")
+        lines.extend(tools[-5:])
+    if p.get("text"):
+        lines.append("")
+        lines.append(p["text"][-2600:])
+    return "\n".join(lines)[:4000]
+
+
+def begin_progress(sid, title):
+    with progress_lock:
+        p = progress.get(sid)
+        if p and not p.get("final"):
+            return p
+        p = {
+            "title": title,
+            "msg": None,
+            "text": "",
+            "tools": [],
+            "last": 0.0,
+            "final": False,
+            "typing": True,
+        }
+        progress[sid] = p
+    try:
+        message = send("⚙️ Работаю…")
+        if message:
+            p["msg"] = message["message_id"]
+            remember_sid(message["message_id"], sid)
+        else:
+            print("progress: нет привязанного чата", file=sys.stderr)
+    except Exception as exc:
+        print(f"progress: {exc}", file=sys.stderr)
+    return p
+
+
+def update_progress(sid, force=False):
+    p = progress.get(sid)
+    if not p or p.get("final") or not p.get("msg"):
+        return
+    now = time.time()
+    if not force and now - p.get("last", 0) < 1.5:
+        return
+    p["last"] = now
+    try:
+        edit_message(p["msg"], render_progress(p))
+    except Exception as exc:
+        print(f"progress edit: {exc}", file=sys.stderr)
+
+
+def delivered_hash(text):
+    return hashlib.sha1((text or "").encode()).hexdigest()[:16]
+
+
+def mark_delivered(sid, text):
+    state = load_state()
+    with lock:
+        state.setdefault("delivered", {})[sid] = delivered_hash(text)
+        save_state(state)
+
+
+def drop_progress(sid):
+    p = progress.get(sid)
+    if not p:
+        return
+    with progress_lock:
+        p["final"] = True
+        p["typing"] = False
+    chat = load_state().get("chat_id")
+    if p.get("msg") and chat:
+        try:
+            tg("deleteMessage", chat_id=chat, message_id=p["msg"])
+        except Exception as exc:
+            print(f"progress delete: {exc}", file=sys.stderr)
+    p["msg"] = None
+
+
+def deliver(sid, text):
+    drop_progress(sid)
+    text = (text or "").strip()
+    if not text:
+        return
+    try:
+        send(text)
+        mark_delivered(sid, text)
+    except Exception as exc:
+        print(f"send final: {exc}", file=sys.stderr)
+
+
+def seed_delivered():
+    sid = load_state().get("session_id")
+    if not sid:
+        return
+    try:
+        text = tail_of(sid)
+    except Exception:
+        text = ""
+    if text:
+        mark_delivered(sid, text)
+
+
+def delivery_loop():
+    candidate = {}
+    while True:
+        time.sleep(3)
+        try:
+            state = load_state()
+            sid = state.get("session_id")
+            if not sid:
+                continue
+            if session_busy(sid):
+                candidate.pop(sid, None)
+                continue
+            text = tail_of(sid)
+            if not text:
+                continue
+            digest = delivered_hash(text)
+            if state.get("delivered", {}).get(sid) == digest:
+                candidate.pop(sid, None)
+                continue
+            if candidate.get(sid) != digest:
+                candidate[sid] = digest
+                continue
+            send(text)
+            mark_delivered(sid, text)
+            candidate.pop(sid, None)
+            print(f"delivered {len(text)} chars to {sid}", flush=True)
+        except Exception as exc:
+            print(f"delivery: {exc}", file=sys.stderr)
+
+
+def typing_loop():
+    while True:
+        time.sleep(4)
+        chat = load_state().get("chat_id")
+        if not chat:
+            continue
+        with progress_lock:
+            active = any(p.get("typing") and not p.get("final") for p in progress.values())
+        if active:
+            try:
+                tg("sendChatAction", chat_id=chat, action="typing")
+            except Exception:
+                pass
+
+
+# ---------- attachments ----------
+
+def safe_name(name, fallback="file"):
+    name = re.sub(r"[^\w.-]+", "_", str(name or ""))[-70:]
+    return name or fallback
+
+
+def download_file(file_id, name, size=0):
+    if size and size > 20 * 1024 * 1024:
+        raise RuntimeError("файл больше 20 МБ — Telegram не отдаёт такое ботам")
+    info = tg("getFile", file_id=file_id)
+    path = info["file_path"]
+    url = f"https://api.telegram.org/file/bot{token()}/{path}"
+    with telegram_opener().open(url, timeout=90) as resp:
+        data = resp.read()
+    FILES_DIR.mkdir(parents=True, exist_ok=True)
+    dest = FILES_DIR / f"{int(time.time())}_{safe_name(name, Path(path).name)}"
+    dest.write_bytes(data)
+    return dest
+
+
+def pick_attachment(message):
+    if message.get("photo"):
+        photo = message["photo"][-1]
+        return {
+            "file_id": photo["file_id"],
+            "name": f"photo_{photo.get('file_unique_id', int(time.time()))}.jpg",
+            "size": photo.get("file_size", 0),
+            "kind": "photo",
+        }
+    for key, ext in (
+        ("document", ""),
+        ("voice", ".oga"),
+        ("audio", ".mp3"),
+        ("video", ".mp4"),
+        ("animation", ".mp4"),
+    ):
+        obj = message.get(key)
+        if not obj:
+            continue
+        name = obj.get("file_name") or f"{key}_{int(time.time())}{ext}"
+        return {
+            "file_id": obj["file_id"],
+            "name": name,
+            "size": obj.get("file_size", 0),
+            "kind": key,
+        }
+    return None
+
+
+def sw_status():
+    out = subprocess.run(
+        ["superwhisper", "status"], capture_output=True, text=True, timeout=10
+    ).stdout
+    return json.loads(out) if out.strip() else {}
+
+
+def transcribe(path, language):
+    out = subprocess.run(
+        ["superwhisper", "transcribe", str(path), "--language", language],
+        capture_output=True, text=True, timeout=60,
+    )
+    try:
+        session_id = json.loads(out.stdout).get("session_id")
+    except Exception:
+        session_id = None
+    if session_id is None:
+        raise RuntimeError(out.stderr.strip() or "superwhisper не принял файл")
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        try:
+            status = sw_status()
+        except Exception:
+            status = {}
+        last = status.get("last") or {}
+        if last.get("session_id") == session_id and status.get("phase") == "idle":
+            text = (last.get("text") or "").strip()
+            if text or last.get("warning"):
+                return text
+        time.sleep(0.7)
+    return ""
+
+
+# ---------- prompts ----------
+
+def send_prompt(sid, text, files=(), delivery=None):
+    body = {"text": text or "(вложение)"}
+    if files:
+        body["files"] = [{"uri": p.as_uri(), "name": p.name} for p in files]
+    if delivery:
+        body["delivery"] = delivery
+    api("POST", f"/api/session/{urllib.parse.quote(sid)}/prompt", body)
+
+
+def models_list():
+    data = api("GET", "/api/model").get("data", [])
+    out = []
+    seen = set()
+    for model in data:
+        if model.get("enabled") is False:
+            continue
+        key = (model.get("providerID"), model.get("modelID") or model.get("id"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(
+            {
+                "id": model.get("modelID") or model.get("id"),
+                "providerID": model.get("providerID"),
+                "label": f"{model.get('name') or key[1]} · {model.get('providerID')}",
+            }
+        )
+    return out
+
+
+def agents_list():
+    data = api("GET", "/api/agent").get("data", [])
+    return [
+        {"id": a["id"], "label": a.get("name") or a["id"]}
+        for a in data
+        if not a.get("hidden") and a.get("mode") in ("primary", "all")
+    ]
+
+
+# ---------- commands ----------
+
+def fmt_session(index, s):
+    title = (s.get("title") or "(без названия)")[:60]
+    outcome = s.get("outcome") or "—"
+    return f"{index}. {title} [{outcome}] {s.get('id','')[:12]}…"
+
+
+def sessions_keyboard(items):
+    rows = []
+    for i, s in enumerate(items):
+        title = (s.get("title") or "(без названия)")[:34]
+        rows.append([{"text": f"{i + 1}. {title}", "callback_data": f"s:{s['id']}"}])
+    rows.append(
+        [
+            {"text": "➕ Новая", "callback_data": "new"},
+            {"text": "⏹ Стоп", "callback_data": "stop"},
+        ]
+    )
+    rows.append([{"text": "🔄 Обновить", "callback_data": "refresh"}])
+    return keyboard(rows)
+
+
+def show_sessions():
+    items = sessions()
+    if not items:
+        send("Сессий нет. /new — создать.")
+        return
+    state = load_state()
+    with lock:
+        state["session_list"] = [s["id"] for s in items]
+        save_state(state)
+    send(
+        "Сессии:\n" + "\n".join(fmt_session(i + 1, s) for i, s in enumerate(items)),
+        keyboard=sessions_keyboard(items),
+    )
+
+
+def set_session(sid, title=None):
+    info = {}
+    try:
+        info = session_info(sid)
+    except Exception:
+        pass
+    state = load_state()
+    with lock:
+        state["session_id"] = sid
+        state["session_title"] = title or info.get("title") or "(без названия)"
+        save_state(state)
+    try:
+        old = tail_of(sid)
+        if old:
+            mark_delivered(sid, old)
+    except Exception:
+        pass
+    return state["session_title"]
+
+
+def create_session(title=None):
+    data = api("POST", "/api/session", {"title": title})
+    info = data.get("data", data)
+    set_session(info["id"], info.get("title") or title)
+    return info
+
+
+def show_models():
+    choices = models_list()
+    state = load_state()
+    with lock:
+        state["model_choices"] = choices
+        save_state(state)
+    rows = [
+        [{"text": m["label"][:60], "callback_data": f"mdl:{i}"}]
+        for i, m in enumerate(choices[:30])
+    ]
+    send(f"Модели ({len(choices)}):", keyboard=keyboard(rows))
+
+
+def show_agents():
+    choices = agents_list()
+    state = load_state()
+    with lock:
+        state["agent_choices"] = choices
+        save_state(state)
+    rows = [
+        [{"text": a["label"][:60], "callback_data": f"agt:{i}"}]
+        for i, a in enumerate(choices[:30])
+    ]
+    send("Агенты:", keyboard=keyboard(rows))
+
+
+def show_perms(sid):
+    try:
+        items = api("GET", f"/api/session/{urllib.parse.quote(sid)}/permission").get("data", [])
+    except Exception as exc:
+        send(f"Не смог получить разрешения: {exc}")
+        return
+    if not items:
+        send("Ожидающих разрешений нет.")
+        return
+    for req in items:
+        ask_permission(req)
+
+
+def ask_permission(req):
+    req_id = req["id"]
+    sid = req["sessionID"]
+    state = load_state()
+    with lock:
+        state.setdefault("perms", {})[req_id] = sid
+        save_state(state)
+    resources = "\n".join(f"• {r}" for r in (req.get("resources") or [])[:8])
+    message = "\n".join(
+        filter(
+            None,
+            [
+                "🔐 Нужно разрешение",
+                f"сессия: {session_title(sid)}",
+                f"действие: {req.get('action')}",
+                resources,
+                req.get("message") or "",
+            ],
+        )
+    )
+    rows = [
+        [
+            {"text": "✅ Один раз", "callback_data": f"p:once:{req_id}"},
+            {"text": "♾ Всегда", "callback_data": f"p:always:{req_id}"},
+        ],
+        [{"text": "❌ Отклонить", "callback_data": f"p:reject:{req_id}"}],
+    ]
+    msg = send(message, keyboard=keyboard(rows))
+    remember_sid(msg["message_id"] if msg else None, sid)
+
+
+def handle_command(text, state):
+    cmd, _, rest = text.partition(" ")
+    rest = rest.strip()
+    chat = state.get("chat_id")
+
+    if cmd in ("/start", "/help"):
+        send("OpenCode bridge на связи.\n\n" + HELP + f"\nchat_id: {chat}")
+
+    elif cmd == "/sessions":
+        show_sessions()
+
+    elif cmd == "/use":
+        items = sessions(50)
+        target = None
+        if rest.isdigit():
+            pos = int(rest) - 1
+            if 0 <= pos < len(items):
+                target = items[pos]["id"]
+        elif rest.startswith("ses_"):
+            target = rest
+        if not target:
+            send("Не понял номер. Сначала /sessions.")
+            return
+        send(f"Текущая сессия: {set_session(target)}")
+
+    elif cmd == "/new":
+        info = create_session(rest or None)
+        send(f"Создана сессия: {info.get('title') or '(без названия)'}\n{info['id']}")
+
+    elif cmd == "/status":
+        sid = state.get("session_id")
+        lines = []
+        if sid:
+            try:
+                info = session_info(sid)
+                busy = session_busy(sid)
+                model = info.get("model") or {}
+                agent = info.get("agent")
+                lines.append(f"Сессия: {info.get('title') or state.get('session_title', '—')}")
+                lines.append(f"id: {sid}")
+                lines.append(f"состояние: {'выполняется' if busy else (info.get('outcome') or 'ожидает')}")
+                lines.append(f"модель: {model.get('id') or 'по умолчанию'}")
+                lines.append(f"агент: {agent or 'по умолчанию'}")
+            except Exception as exc:
+                lines.append(f"Сессия: {sid} (недоступна: {exc})")
+        else:
+            lines.append("Сессия не выбрана: /sessions или /new")
+        try:
+            mode = subprocess.run(
+                [str(HOME / ".local/bin/vpn-mode"), "state"],
+                capture_output=True, text=True, timeout=5,
+            ).stdout.strip()
+            node = (HOME / ".config/sing-box/selected").read_text().strip()
+            lines.append(f"VPN: {mode or '?'} ({node or '—'})")
+        except Exception:
+            pass
+        send("\n".join(lines))
+
+    elif cmd == "/model":
+        show_models()
+
+    elif cmd == "/agent":
+        show_agents()
+
+    elif cmd == "/stop":
+        sid = state.get("session_id")
+        if not sid:
+            send("Сессия не выбрана.")
+            return
+        api("POST", f"/api/session/{urllib.parse.quote(sid)}/interrupt")
+        send("Прервал выполнение.")
+
+    elif cmd in ("/steer", "/queue"):
+        if not rest:
+            send(f"Использование: {cmd} текст")
+            return
+        sid = state.get("session_id")
+        if not sid:
+            send("Сессия не выбрана.")
+            return
+        delivery = "steer" if cmd == "/steer" else "queue"
+        send_prompt(sid, rest, delivery=delivery)
+        send("Отправил." if delivery == "steer" else "В очереди.")
+
+    elif cmd in ("/perms", "/perm"):
+        sid = state.get("session_id")
+        if not sid:
+            send("Сессия не выбрана.")
+            return
+        show_perms(sid)
+
+    elif cmd == "/stt":
+        if not rest:
+            send(f"Язык распознавания: {state.get('stt_language', 'ru')}\n/stt ru|en")
+        else:
+            with lock:
+                state["stt_language"] = rest
+                save_state(state)
+            send(f"Язык распознавания: {rest}")
+
+    elif cmd == "/vpn":
+        if rest not in ("off", "proxy", "tun", "status"):
+            send("Использование: /vpn off|proxy|tun|status")
+            return
+        out = subprocess.run(
+            [str(HOME / ".local/bin/vpn-mode"), rest],
+            capture_output=True, text=True, timeout=60,
+        )
+        send((out.stdout or out.stderr).strip()[:1000] or f"режим: {rest}")
+
+    else:
+        send("Неизвестная команда.\n\n" + HELP)
+
+
+# ---------- callbacks ----------
+
+def handle_callback(cq):
+    data = cq.get("data") or ""
+    message = cq.get("message") or {}
+    chat_id = message.get("chat", {}).get("id")
+    message_id = message.get("message_id")
+    state = load_state()
+
+    if not chat_id or str(chat_id) != str(state.get("chat_id")):
+        answer_callback(cq["id"], "Чужой чат")
+        return
+
+    answer_callback(cq["id"])
+
+    if data.startswith("s:"):
+        sid = data[2:]
+        title = set_session(sid)
+        if message_id:
+            edit_message(message_id, f"Текущая сессия: {title}\n{sid}")
+        return
+
+    if data == "new":
+        info = create_session()
+        if message_id:
+            edit_message(message_id, f"Создана сессия: {info.get('title') or '(без названия)'}")
+        return
+
+    if data == "stop":
+        sid = state.get("session_id")
+        if not sid:
+            return
+        try:
+            api("POST", f"/api/session/{urllib.parse.quote(sid)}/interrupt")
+            if message_id:
+                edit_message(message_id, "⏹ Прервал выполнение.")
+        except Exception as exc:
+            if message_id:
+                edit_message(message_id, f"Не смог прервать: {exc}")
+        return
+
+    if data == "refresh":
+        items = sessions()
+        if not message_id:
+            return
+        edit_message(
+            message_id,
+            "Сессии:\n" + "\n".join(fmt_session(i + 1, s) for i, s in enumerate(items))
+            if items else "Сессий нет.",
+            keyboard=sessions_keyboard(items) if items else None,
+        )
+        return
+
+    if data.startswith("mdl:"):
+        index = data[4:]
+        choices = state.get("model_choices") or []
+        sid = state.get("session_id")
+        if not sid or not index.isdigit() or int(index) >= len(choices):
+            if message_id:
+                edit_message(message_id, "Список устарел: /model")
+            return
+        choice = choices[int(index)]
+        try:
+            api(
+                "POST",
+                f"/api/session/{urllib.parse.quote(sid)}/model",
+                {"model": {"id": choice["id"], "providerID": choice["providerID"]}},
+            )
+            if message_id:
+                edit_message(message_id, f"Модель: {choice['label']}")
+        except Exception as exc:
+            if message_id:
+                edit_message(message_id, f"Не смог переключить модель: {exc}")
+        return
+
+    if data.startswith("agt:"):
+        index = data[4:]
+        choices = state.get("agent_choices") or []
+        sid = state.get("session_id")
+        if not sid or not index.isdigit() or int(index) >= len(choices):
+            if message_id:
+                edit_message(message_id, "Список устарел: /agent")
+            return
+        choice = choices[int(index)]
+        try:
+            api(
+                "POST",
+                f"/api/session/{urllib.parse.quote(sid)}/agent",
+                {"agent": choice["id"]},
+            )
+            if message_id:
+                edit_message(message_id, f"Агент: {choice['label']}")
+        except Exception as exc:
+            if message_id:
+                edit_message(message_id, f"Не смог переключить агента: {exc}")
+        return
+
+    if data.startswith("p:"):
+        _, decision, req_id = data.split(":", 2)
+        sid = (state.get("perms") or {}).get(req_id)
+        if not sid:
+            if message_id:
+                edit_message(message_id, "Запрос устарел.")
+            return
+        try:
+            api(
+                "POST",
+                f"/api/session/{urllib.parse.quote(sid)}/permission/{urllib.parse.quote(req_id)}/reply",
+                {"decision": decision},
+            )
+            if message_id:
+                verdict = {"once": "✅ разрешено один раз", "always": "♾ разрешено всегда", "reject": "❌ отклонено"}.get(decision, decision)
+                edit_message(message_id, f"🔐 {verdict}")
+        except Exception as exc:
+            if message_id:
+                edit_message(message_id, f"Не смог ответить: {exc}")
+        return
+
+
+# ---------- messages ----------
+
+def handle_message(update):
+    message = update.get("message")
+    if not message:
+        return
+    text = message.get("text") or ""
+    caption = message.get("caption") or ""
+    chat_id = message.get("chat", {}).get("id")
+    state = load_state()
+
+    with lock:
+        if not state.get("chat_id"):
+            state["chat_id"] = chat_id
+            save_state(state)
+        elif str(state["chat_id"]) != str(chat_id):
+            return
+        state["update_id"] = update["update_id"] + 1
+        save_state(state)
+
+    if text.startswith("/"):
+        handle_command(text, state)
+        return
+
+    reply = message.get("reply_to_message")
+    sid = None
+    if reply:
+        with lock:
+            sid = state.get("notified", {}).get(str(reply.get("message_id")))
+    if not sid:
+        sid = state.get("session_id")
+    if not sid:
+        send("Нет выбранной сессии: /sessions или /new")
+        return
+
+    attachment = pick_attachment(message)
+    files = []
+    if attachment:
+        kind = attachment["kind"]
+        try:
+            path = download_file(attachment["file_id"], attachment["name"], attachment["size"])
+        except Exception as exc:
+            send(f"Не смог скачать вложение: {exc}")
+            return
+        if kind in ("voice", "audio"):
+            send("🎧 Расшифровываю…")
+            wav = path
+            if path.suffix.lower() != ".wav":
+                wav = path.with_suffix(".wav")
+                subprocess.run(
+                    ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                     "-i", str(path), "-ar", "16000", "-ac", "1", str(wav)],
+                    check=False,
+                )
+            try:
+                transcript = transcribe(wav, state.get("stt_language", "ru"))
+            except Exception as exc:
+                transcript = ""
+                send(f"Распознавание не удалось: {exc}")
+            if not transcript:
+                send("Не разобрал голосовое — попробуй ещё раз или напиши текстом.")
+                return
+            text = transcript
+            send("📝 " + transcript[:3500])
+        files.append(path)
+
+    text = (text or caption).strip()
+    if not text and files:
+        text = "(вложение)"
+
+    if not text and not files:
+        return
+
+    queued = session_busy(sid)
+    if text.startswith("/steer "):
+        text = text[7:].strip()
+        queued = False
+    elif text.startswith("/queue "):
+        text = text[7:].strip()
+        queued = True
+
+    try:
+        send_prompt(sid, text, files=files, delivery="queue" if queued else None)
+    except Exception as exc:
+        send(f"Не смог отправить: {exc}")
+        return
+    if queued:
+        send(f"⏳ В очереди: «{session_title(sid)}»")
+
+
+def poll_telegram():
+    offset = load_state().get("update_id", 0)
+    while True:
+        try:
+            updates = tg(
+                "getUpdates",
+                http_timeout=75,
+                offset=offset,
+                timeout=25,
+                allowed_updates=["message", "callback_query"],
+            )
+            for update in updates:
+                offset = update["update_id"] + 1
+                try:
+                    if update.get("callback_query"):
+                        handle_callback(update["callback_query"])
+                    else:
+                        handle_message(update)
+                except Exception as exc:
+                    print(f"handle_update: {exc}", file=sys.stderr)
+        except Exception as exc:
+            print(f"getUpdates: {exc}", file=sys.stderr)
+            time.sleep(5)
+
+
+# ---------- events ----------
+
+def notify(event):
+    kind = event.get("type")
+    data = event.get("data", {})
+    sid = data.get("sessionID")
+    if not sid:
+        return
+
+    if kind == "permission.asked":
+        ask_permission(data)
+        return
+
+    state = load_state()
+    current = sid == state.get("session_id")
+
+    if kind == "session.execution.started":
+        IDLE_UNTIL.pop(sid, None)
+        if not current:
+            return
+        try:
+            info = session_info(sid)
+        except Exception:
+            info = {}
+        if info.get("parentID"):
+            return
+        begin_progress(sid, info.get("title") or "Работаю…")
+        return
+
+    if kind == "session.text.delta":
+        if not current:
+            return
+        p = progress.get(sid)
+        if p and not p.get("final"):
+            p["text"] = (p.get("text") or "") + (data.get("delta") or "")
+            update_progress(sid)
+        return
+
+    if kind in ("session.tool.called", "session.tool.failed"):
+        if not current:
+            return
+        p = progress.get(sid)
+        if p and not p.get("final"):
+            tool = data.get("id") or "tool"
+            brief = tool_brief(data)
+            mark = "✗" if kind == "session.tool.failed" else "🔧"
+            line = f"{mark} {tool}: {brief}".rstrip(": ")
+            p["tools"] = (p.get("tools") or []) + [line]
+            update_progress(sid)
+        return
+
+    if kind not in (
+        "session.execution.succeeded",
+        "session.execution.failed",
+        "session.execution.interrupted",
+    ):
+        return
+
+    icon = {
+        "session.execution.succeeded": "✅",
+        "session.execution.failed": "❌",
+        "session.execution.interrupted": "⏹",
+    }[kind]
+
+    print(f"event {kind} sid={sid[-6:]} current={current}", flush=True)
+    IDLE_UNTIL[sid] = int(time.time() * 1000)
+
+    if kind == "session.execution.succeeded":
+        if current:
+            drop_progress(sid)
+            return
+        tail = tail_of(sid)
+        if tail and load_state().get("delivered", {}).get(sid) != delivered_hash(tail):
+            send(f"✅ {session_title(sid)}\n\n{tail}")
+            mark_delivered(sid, tail)
+        return
+
+    text = f"{icon} {session_title(sid)}"
+    if kind == "session.execution.failed":
+        err = data.get("error", {})
+        text += f"\nошибка: {err.get('message', err.get('type', 'неизвестно'))}"
+    else:
+        text += f"\nпричина: {data.get('reason', '—')}"
+    if current:
+        deliver(sid, text)
+        tail = tail_of(sid)
+        if tail:
+            mark_delivered(sid, tail)
+    else:
+        send(text)
+
+
+def watch_events():
+    types = [
+        "session.execution.started",
+        "session.execution.succeeded",
+        "session.execution.failed",
+        "session.execution.interrupted",
+        "session.text.delta",
+        "session.tool.called",
+        "session.tool.failed",
+        "permission.asked",
+    ]
+    query = "&".join("types=" + urllib.parse.quote(t) for t in types)
+    while True:
+        try:
+            url, password = service()
+            req = urllib.request.Request(
+                f"{url}/api/event?{query}",
+                headers={
+                    "Authorization": "Basic "
+                    + base64.b64encode(f"opencode:{password}".encode()).decode(),
+                    "Accept": "text/event-stream",
+                },
+            )
+            with LOCAL_OPENER.open(req, timeout=120) as resp:
+                print("event stream connected", flush=True)
+                event_name = None
+                for raw in resp:
+                    line = raw.decode(errors="replace").rstrip("\n")
+                    if line.startswith("event:"):
+                        event_name = line[6:].strip()
+                    elif line.startswith("data:"):
+                        payload = line[5:].strip()
+                        if not payload:
+                            continue
+                        try:
+                            event = json.loads(payload)
+                        except Exception:
+                            continue
+                        if event.get("type") or event_name:
+                            event.setdefault("type", event_name)
+                            try:
+                                notify(event)
+                            except Exception as exc:
+                                print(f"notify: {exc}", file=sys.stderr)
+                    elif line == "":
+                        event_name = None
+        except Exception as exc:
+            print(f"event stream: {exc}", file=sys.stderr)
+        time.sleep(3)
+
+
+# ---------- cli ----------
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "run"
+    if cmd == "setup":
+        me = tg("getMe")
+        print(f"бот: @{me['username']} ({me.get('first_name','')})")
+        state = load_state()
+        print("чат:", state.get("chat_id") or "ещё не привязан — напиши боту /start")
+    elif cmd == "run":
+        seed_delivered()
+        threading.Thread(target=typing_loop, daemon=True).start()
+        threading.Thread(target=delivery_loop, daemon=True).start()
+        threading.Thread(target=poll_telegram, daemon=True).start()
+        watch_events()
+    elif cmd == "status":
+        state = load_state()
+        print("чат:", state.get("chat_id") or "не привязан")
+        print("сессия:", state.get("session_id") or "не выбрана")
+        print("stt:", state.get("stt_language", "ru"))
+        print("юнит:", subprocess.run(
+            ["systemctl", "--user", "is-active", UNIT],
+            capture_output=True, text=True).stdout.strip())
+    elif cmd == "send":
+        if len(argv) < 3:
+            die("usage: opencode-telegram send <text>")
+        msg = send(" ".join(argv[2:]))
+        print("sent", msg["message_id"] if msg else "no chat")
+    else:
+        die(f"неизвестная команда {cmd!r}")
+
+
+if __name__ == "__main__":
+    main(sys.argv)
